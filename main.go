@@ -18,7 +18,7 @@ import (
 	"repomirror/rpm"
 )
 
-var version = "2026.11.24"
+var version = "2026.12.06"
 
 func main() { //nolint:gocyclo
 	// Determine the directory the binary lives in (USB drive root).
