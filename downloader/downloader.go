@@ -470,6 +470,28 @@ func ForgetPath(path string) {
 	_ = clearResumeMarker(path)  //nolint:errcheck
 }
 
+// ForgetPaths drops cached checksum and resume state for every path in one
+// transaction.
+func ForgetPaths(paths []string) {
+	if len(paths) == 0 {
+		return
+	}
+	db, err := getStateDB()
+	if err != nil {
+		return
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return
+	}
+	for _, p := range paths {
+		p = filepath.Clean(p)
+		_, _ = tx.Exec("DELETE FROM checksum_cache WHERE path = ?", p) //nolint:errcheck
+		_, _ = tx.Exec("DELETE FROM resume_markers WHERE path = ?", p) //nolint:errcheck
+	}
+	_ = tx.Commit() //nolint:errcheck
+}
+
 // MovePath renames src to dst and moves its cached checksum state with it.
 func MovePath(src, dst string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
