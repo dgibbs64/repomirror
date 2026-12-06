@@ -3,12 +3,13 @@
 package prune
 
 import (
-	"io/fs"
 	"log"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"repomirror/downloader"
 )
@@ -35,23 +36,39 @@ type Options struct {
 	Label string
 }
 
-const maxListed = 20
+const (
+	maxListed   = 20
+	walkWorkers = 16
+)
+
+type candidate struct {
+	rel  string
+	abs  string
+	size int64
+}
+
+type dirState struct {
+	entries int
+	gone    int
+}
 
 type walker struct {
-	o      Options
-	base   string
-	root   *os.Root
-	skip   map[string]bool
-	dirs   []string
-	listed int
-	st     Stats
+	o     Options
+	base  string
+	root  *os.Root
+	skip  map[string]bool
+	mu    sync.Mutex
+	dirs  map[string]*dirState
+	cands []candidate
+	err   error
+	st    Stats
 }
 
 // Run walks root and removes files that are not in o.Keep. Symlinks are left
 // alone. Directories left empty are removed, except root itself. All
 // removals go through an os.Root so nothing outside root can be touched.
 func Run(root string, o Options) (Stats, error) {
-	w := &walker{o: o, base: filepath.Clean(root), skip: map[string]bool{}}
+	w := &walker{o: o, base: filepath.Clean(root), skip: map[string]bool{}, dirs: map[string]*dirState{}}
 	for _, s := range o.Skip {
 		w.skip[filepath.Clean(s)] = true
 	}
@@ -65,53 +82,106 @@ func Run(root string, o Options) (Stats, error) {
 	defer func() { _ = r.Close() }()
 	w.root = r
 
-	walkRoot := w.base
-	if fi, err := os.Lstat(w.base); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
-		walkRoot += string(filepath.Separator)
-	}
-	err = filepath.WalkDir(walkRoot, func(abs string, d fs.DirEntry, err error) error {
-		rel, relErr := filepath.Rel(w.base, abs)
-		if relErr != nil {
-			return relErr
-		}
-		return w.visit(filepath.ToSlash(rel), d, err)
-	})
-	if err != nil {
+	if err := w.walk(); err != nil {
 		return w.st, err
 	}
-	if !o.DryRun && !o.TempOnly {
+	sort.Slice(w.cands, func(i, j int) bool { return walkOrderLess(w.cands[i].rel, w.cands[j].rel) })
+	if o.DryRun {
+		w.listDryRun()
+		return w.st, nil
+	}
+	w.removeFiles()
+	if !o.TempOnly {
 		w.removeEmptyDirs()
 	}
 	return w.st, nil
 }
 
-func (w *walker) visit(rel string, d fs.DirEntry, err error) error {
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
+func (w *walker) abs(rel string) string {
 	if rel == "." {
+		return w.base
+	}
+	return filepath.Join(w.base, filepath.FromSlash(rel))
+}
+
+func (w *walker) walk() error {
+	queue := []string{"."}
+	pending := 1
+	var mu sync.Mutex
+	cond := sync.NewCond(&mu)
+	var wg sync.WaitGroup
+	for range walkWorkers {
+		wg.Go(func() {
+			for {
+				mu.Lock()
+				for len(queue) == 0 && pending > 0 {
+					cond.Wait()
+				}
+				if len(queue) == 0 {
+					mu.Unlock()
+					return
+				}
+				rel := queue[len(queue)-1]
+				queue = queue[:len(queue)-1]
+				mu.Unlock()
+
+				subs := w.readDir(rel)
+
+				mu.Lock()
+				queue = append(queue, subs...)
+				pending += len(subs) - 1
+				cond.Broadcast()
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	return w.err
+}
+
+func (w *walker) readDir(rel string) []string {
+	w.mu.Lock()
+	failed := w.err != nil
+	w.mu.Unlock()
+	if failed {
 		return nil
 	}
-	abs := filepath.Join(w.base, filepath.FromSlash(rel))
-	if d.IsDir() {
-		if w.skip[abs] {
-			return filepath.SkipDir
-		}
-		w.dirs = append(w.dirs, rel)
-		return nil
-	}
-	if !d.Type().IsRegular() || !w.shouldRemove(abs) {
-		return nil
-	}
-	info, err := d.Info()
+	entries, err := os.ReadDir(w.abs(rel))
 	if err != nil {
+		if !os.IsNotExist(err) {
+			w.mu.Lock()
+			if w.err == nil {
+				w.err = err
+			}
+			w.mu.Unlock()
+		}
 		return nil
 	}
-	w.remove(rel, abs, info.Size())
-	return nil
+	var subs []string
+	var cands []candidate
+	for _, d := range entries {
+		childRel := path.Join(rel, d.Name())
+		childAbs := w.abs(childRel)
+		if d.IsDir() {
+			if !w.skip[childAbs] {
+				subs = append(subs, childRel)
+			}
+			continue
+		}
+		if !d.Type().IsRegular() || !w.shouldRemove(childAbs) {
+			continue
+		}
+		info, err := d.Info()
+		if err != nil {
+			continue
+		}
+		cands = append(cands, candidate{rel: childRel, abs: childAbs, size: info.Size()})
+	}
+	w.mu.Lock()
+	w.dirs[rel] = &dirState{entries: len(entries)}
+	w.cands = append(w.cands, cands...)
+	w.mu.Unlock()
+	return subs
 }
 
 func (w *walker) shouldRemove(abs string) bool {
@@ -121,35 +191,88 @@ func (w *walker) shouldRemove(abs string) bool {
 	return !w.o.TempOnly || downloader.IsTempFile(abs)
 }
 
-func (w *walker) remove(rel, abs string, size int64) {
-	if w.o.DryRun {
-		if w.listed < maxListed {
-			log.Printf("%s would remove %s", w.o.Label, abs)
-			w.listed++
+func (w *walker) listDryRun() {
+	for i, c := range w.cands {
+		if i < maxListed {
+			log.Printf("%s would remove %s", w.o.Label, c.abs)
 		}
 		w.st.Files++
-		w.st.Bytes += size
-		return
+		w.st.Bytes += c.size
 	}
-	if err := w.root.Remove(filepath.FromSlash(rel)); err != nil && !os.IsNotExist(err) {
-		log.Printf("%s could not remove %s: %v", w.o.Label, abs, err)
-		return
+}
+
+func (w *walker) removeFiles() {
+	errs := make([]error, len(w.cands))
+	next := make(chan int)
+	var wg sync.WaitGroup
+	for range walkWorkers {
+		wg.Go(func() {
+			for i := range next {
+				errs[i] = w.root.Remove(filepath.FromSlash(w.cands[i].rel))
+			}
+		})
 	}
-	w.st.Files++
-	w.st.Bytes += size
-	downloader.ForgetPath(abs)
+	for i := range w.cands {
+		next <- i
+	}
+	close(next)
+	wg.Wait()
+
+	forget := make([]string, 0, len(w.cands))
+	for i, c := range w.cands {
+		if err := errs[i]; err != nil && !os.IsNotExist(err) {
+			log.Printf("%s could not remove %s: %v", w.o.Label, c.abs, err)
+			continue
+		}
+		w.st.Files++
+		w.st.Bytes += c.size
+		if d := w.dirs[path.Dir(c.rel)]; d != nil {
+			d.gone++
+		}
+		forget = append(forget, c.abs)
+	}
+	downloader.ForgetPaths(forget)
 }
 
 func (w *walker) removeEmptyDirs() {
-	sort.Slice(w.dirs, func(i, j int) bool { return len(w.dirs[i]) > len(w.dirs[j]) })
-	for _, rel := range w.dirs {
-		abs := filepath.Join(w.base, filepath.FromSlash(rel))
-		if isUnder(abs, w.o.Skip) {
+	rels := make([]string, 0, len(w.dirs))
+	for rel := range w.dirs {
+		if rel != "." {
+			rels = append(rels, rel)
+		}
+	}
+	sort.Slice(rels, func(i, j int) bool { return len(rels[i]) > len(rels[j]) })
+	for _, rel := range rels {
+		d := w.dirs[rel]
+		if d.gone < d.entries || isUnder(w.abs(rel), w.o.Skip) {
 			continue
 		}
 		if err := w.root.Remove(filepath.FromSlash(rel)); err == nil {
 			w.st.Dirs++
+			if parent := w.dirs[path.Dir(rel)]; parent != nil {
+				parent.gone++
+			}
 		}
+	}
+}
+
+func walkOrderLess(a, b string) bool {
+	for {
+		ai, bi := strings.IndexByte(a, '/'), strings.IndexByte(b, '/')
+		ah, bh := a, b
+		if ai >= 0 {
+			ah = a[:ai]
+		}
+		if bi >= 0 {
+			bh = b[:bi]
+		}
+		if ah != bh {
+			return ah < bh
+		}
+		if ai < 0 || bi < 0 {
+			return ai < bi
+		}
+		a, b = a[ai+1:], b[bi+1:]
 	}
 }
 
